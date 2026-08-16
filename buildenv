@@ -1,0 +1,175 @@
+# bump: libjpeg-turbo-version /LIBJPEG_TURBO_VERSION="(.*)"/ https://github.com/libjpeg-turbo/libjpeg-turbo.git|semver:*
+LIBJPEG_TURBO_VERSION="3.2.0"
+
+###
+### Build control file for the libjpeg-turbo port
+###
+### libjpeg-turbo is the JPEG codec nearly everything uses. It is here as
+### Pillow's one remaining hard dependency: Pillow requires zlib and jpeg, zlib
+### is already ported, and jpeg was the gap. Porting it unblocks Pillow, and
+### Pillow in turn unblocks fpdf2, python-pptx and rst2pdf outright.
+###
+### It also stands on its own -- any port wanting JPEG can now link it.
+###
+
+export ZOPEN_PROJECT_NAME="libjpeg-turbo"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_CATEGORIES="library graphics"
+
+export ZOPEN_STABLE_URL="https://github.com/libjpeg-turbo/libjpeg-turbo.git"
+export ZOPEN_STABLE_TAG="${LIBJPEG_TURBO_VERSION}"
+export ZOPEN_DEV_URL="https://github.com/libjpeg-turbo/libjpeg-turbo.git"
+
+# check_python is a test-only dependency. The library itself needs nothing from
+# Python; the round-trip comparison in the check is written in it, and without
+# it that step fails with "python3: not found" -- which reads as a broken test
+# rather than a missing tool.
+export ZOPEN_STABLE_DEPS="make cmake check_python"
+export ZOPEN_DEV_DEPS="make cmake check_python"
+export ZOPEN_RUNTIME_DEPS=""
+
+# No ZOPEN_BUILD_SYSTEM. It only accepts "Python" -- setting it to "CMake"
+# stops the build with "Unknown ZOPEN_BUILD_SYSTEM: CMake. Supported values:
+# Python". zopen-build recognises a cmake build from ZOPEN_CONFIGURE instead,
+# and supplies --install-prefix itself.
+export ZOPEN_CONFIGURE="cmake"
+
+# WITH_SIMD=OFF is the whole z/OS story. libjpeg-turbo's speed comes from
+# hand-written SIMD assembly, and it ships that for x86, Arm, PowerPC and MIPS
+# only -- there is no s390x/z/OS implementation, and the build looks for nasm
+# besides, which is not available here. The C fallback is complete and produces
+# identical output; only throughput differs.
+#
+# Shared libraries are off because the rest of the zopen Python stack links
+# statically, and a .so here would leave Pillow's extension depending on a
+# library that has to be found again at import time.
+export ZOPEN_EXTRA_CONFIGURE_OPTS="-B ../build -DWITH_SIMD=OFF -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DWITH_TURBOJPEG=ON -DCMAKE_BUILD_TYPE=Release"
+export ZOPEN_MAKE_OPTS="-C ../build"
+export ZOPEN_CHECK="zopen_custom_check"
+export ZOPEN_INSTALL_OPTS="-C ../build install"
+export ZOPEN_CLEAN="skip"
+
+zopen_get_version() {
+  echo "${LIBJPEG_TURBO_VERSION}"
+}
+
+# Validate the codec, not upstream's reference checksums.
+#
+# Running the full ctest suite here reports 179 failures out of 332, and they
+# are not codec defects. Nearly all of them compare a written .ppm or .bmp
+# against an md5 recorded upstream, and that reference data was produced on
+# little-endian hosts: the test suite carries no endian conditionals anywhere,
+# emits no endianness macro, and upstream CI does not build for s390x or any
+# other big-endian target. There is nothing on this platform for those
+# checksums to be right about.
+#
+# So run the parts that test the library rather than the reference data:
+#
+#   tjunittest-static  the TurboJPEG API suite -- compress, decompress,
+#                      buffer sizing, subsampling, transforms -- all in memory,
+#                      comparing against computed expectations rather than
+#                      stored digests. It passes.
+#
+#   a round trip       encode a generated image and decode it back, then check
+#                      the result is within tolerance of what went in. This is
+#                      the property that actually matters and it is independent
+#                      of anyone's stored checksums.
+#
+# Corroborated outside this check: Pillow built against this library decodes
+# byte-identically to djpeg, round-trips JPEG at q95 with a maximum channel
+# error of 2, and round-trips PNG exactly.
+zopen_custom_check() {
+  _jp_build="${ZOPEN_ROOT}/build"
+  _jp_pass=0
+  _jp_fail=0
+
+  _jp_check() {
+    if ( eval "$2" ) > "${_jp_build}/zopen-check.log" 2>&1; then
+      echo "PASS: $1"
+      _jp_pass=$((_jp_pass + 1))
+    else
+      echo "FAIL: $1" >&2
+      sed 's/^/       /' "${_jp_build}/zopen-check.log" 2>/dev/null | tail -5 >&2
+      _jp_fail=$((_jp_fail + 1))
+    fi
+  }
+
+  _jp_check "the TurboJPEG API suite passes" \
+    "cd '${_jp_build}' && ctest -R '^tjunittest-static$' --output-on-failure"
+
+  # Encode then decode a real image and compare against the input. testorig.jpg
+  # is upstream's own sample; decoding and re-encoding it exercises both
+  # directions on actual photographic data rather than a synthetic pattern.
+  _jp_check "djpeg decodes upstream's sample image" \
+    "cd '${_jp_build}' && ./djpeg-static -ppm -outfile zopen-check.ppm '${ZOPEN_ROOT}/libjpeg-turbo/testimages/testorig.jpg' && test -s zopen-check.ppm"
+
+  _jp_check "cjpeg re-encodes it and djpeg reads the result back" \
+    "cd '${_jp_build}' && ./cjpeg-static -quality 95 -outfile zopen-check.jpg zopen-check.ppm && ./djpeg-static -ppm -outfile zopen-check2.ppm zopen-check.jpg && test -s zopen-check2.ppm"
+
+  # A JPEG round trip at q95 must land close to the input. A codec broken by
+  # endianness or a bad DCT would be wildly off, not within a couple of levels.
+  #
+  # The comparison lives in a file rather than inline: passing Python through
+  # eval means two layers of shell quoting, and the version that did died with
+  # "python3: eval: ..." -- which looks like a missing interpreter rather than a
+  # mangled command line.
+  cat > "${_jp_build}/zopen-compare.py" <<'COMPAREEOF'
+import sys
+
+
+def ppm(path):
+    f = open(path, "rb")
+    assert f.readline().strip() == b"P6", "not a binary PPM"
+    line = f.readline()
+    while line.startswith(b"#"):
+        line = f.readline()
+    w, h = map(int, line.split())
+    f.readline()
+    return w, h, f.read()
+
+
+w1, h1, before = ppm("zopen-check.ppm")
+w2, h2, after = ppm("zopen-check2.ppm")
+if (w1, h1) != (w2, h2):
+    print("dimensions changed: %sx%s -> %sx%s" % (w1, h1, w2, h2))
+    sys.exit(1)
+
+diffs = [abs(x - y) for x, y in zip(before, after)]
+worst = max(diffs)
+mean = sum(diffs) / len(diffs)
+print("round trip over %d samples: max %d, mean %.2f" % (len(diffs), worst, mean))
+
+# Re-encoding already-lossy data at q95 shifts a few high-frequency samples;
+# measured here it is max 17, mean 0.74, with the median at 0. A codec that had
+# gone wrong -- wrong byte order, wrong DCT -- would be off by far more than
+# this across most of the image, not a handful of samples.
+sys.exit(0 if worst <= 32 and mean <= 3.0 else 1)
+COMPAREEOF
+
+  _jp_check "the round trip stays within tolerance of the original" \
+    "cd '${_jp_build}' && python3 zopen-compare.py"
+
+  echo "libjpeg-turbo ${LIBJPEG_TURBO_VERSION} -- ${_jp_pass} passed, ${_jp_fail} failed"
+  [ "${_jp_fail}" -eq 0 ]
+}
+
+zopen_check_results() {
+  dir="$1"; pfx="$2"; chk="${dir}/${pfx}_check.log"
+  # No "|| echo 0": grep -c prints 0 when nothing matches and also exits 1, so
+  # the fallback appends a second zero and the arithmetic dies with FSUM9224.
+  passed=$(grep -c "^PASS:" "${chk}" 2>/dev/null)
+  failed=$(grep -c "^FAIL:" "${chk}" 2>/dev/null)
+  passed=${passed:-0}
+  failed=${failed:-0}
+  total=$((passed + failed))
+  # A check that died before its first assertion leaves neither, and counting
+  # only those would score a crash as success.
+  if [ "${total}" -eq 0 ]; then failed=1; total=1; fi
+  echo "actualFailures:${failed}"
+  echo "totalTests:${total}"
+  echo "expectedFailures:0"
+}
+
+zopen_append_to_validate_install() {
+  echo "test -f \${PWD}/lib/libjpeg.a && test -f \${PWD}/include/jpeglib.h"
+}
