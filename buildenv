@@ -1,5 +1,5 @@
 # bump: libjpeg-turbo-version /LIBJPEG_TURBO_VERSION="(.*)"/ https://github.com/libjpeg-turbo/libjpeg-turbo.git|semver:*
-LIBJPEG_TURBO_VERSION="3.2.0"
+LIBJPEG_TURBO_VERSION="10"
 
 ###
 ### Build control file for the libjpeg-turbo port
