@@ -8,8 +8,7 @@ node('linux') {
     build job: 'Port-Pipeline', parameters: [
       string(name: 'PORT_GITHUB_REPO', value: 'https://github.com/zopencommunity/libjpeg-turboport.git'),
       string(name: 'PORT_DESCRIPTION', value: 'SIMD-accelerated JPEG codec'),
-      string(name: 'BUILD_LINE', value: 'DEV'),
-      booleanParam(name: 'PUBLISH_PYTHON_WHEEL', value: true)
+      string(name: 'BUILD_LINE', value: 'DEV')
     ]
   }
 }
